@@ -6,6 +6,11 @@ import { ApiError, available, clearBusy, generate, notice } from './gemini.js';
 store.lockStorage();
 chrome.runtime.onInstalled.addListener(() => store.cachePrune().catch(() => {}));
 
+let cacheNotice = '';
+async function remember(entries) {
+  try { await store.cacheSet(entries); cacheNotice = ''; }
+  catch { cacheNotice = 'Önbelleğe yazılamadı. Çeviri bu sayfada korunuyor.'; }
+}
 const jobs = new Map(); // sekme numarası -> süren isteklerin durdurucuları
 
 const sha = async (text) => {
@@ -52,7 +57,7 @@ async function askImages(items, ctx, model, lang, signal) {
     const hit = out?.images?.find((x) => x?.index === i);
     return hit ? { blocks: cleanBlocks(hit.blocks), glossary } : { error: 'Gemini bu parça için yanıt vermedi.' };
   });
-  await store.cacheSet(items.flatMap((it, i) => (results[i].error ? [] : [[imageKey(it.hash, by, lang), results[i]]])));
+  await remember(items.flatMap((it, i) => (results[i].error ? [] : [[imageKey(it.hash, by, lang), results[i]]])));
   return results;
 }
 
@@ -63,6 +68,7 @@ async function translateImages(msg, signal) {
     return await askImages(msg.items, msg.context, model, lang, signal);
   } catch (e) {
     if (e.fatal || e.code === 'cancelled' || !(e instanceof ApiError)) throw e;
+    if (!['badjson','truncated'].includes(e.code)) return msg.items.map(() => ({error:e.message, terminal:true}));
     if (msg.items.length === 1) return [{ error: e.message }];
     // Toplu istek içerik yüzünden düştüyse parçaları bir kez tek tek dene.
     const out = [];
@@ -71,7 +77,7 @@ async function translateImages(msg, signal) {
         out.push(...(await askImages([it], msg.context, model, lang, signal)));
       } catch (e2) {
         if (e2.fatal || e2.code === 'cancelled') throw e2;
-        out.push({ error: e2.message });
+        out.push({ error: e2.message, terminal:true });
       }
     }
     return out;
@@ -87,6 +93,7 @@ async function cached(model, keys) {
 
 async function translateTexts(list, lang, signal) {
   const { model } = await store.getSettings();
+  if (!(await store.getSettings()).pageText) return list.map(() => null);
   const hashes = await Promise.all(list.map(sha));
   const keys = (m) => hashes.map((h) => `txt:${lang}:${PROMPT_VERSION}:${m}:${h}`);
   const out = await cached(model, keys);
@@ -104,12 +111,12 @@ async function translateTexts(list, lang, signal) {
       out[r.i] = t;
       save.push([keys(by)[r.i], t]);
     }
-    await store.cacheSet(save);
+    await remember(save);
   }
   return out;
 }
 
-async function testKey() {
+async function testKey(_, signal) {
   // Gerçek bir görselle dener: anahtar, model, görsel okuma ve JSON şeması birlikte sınanır.
   const c = new OffscreenCanvas(420, 160);
   const g = c.getContext('2d');
@@ -119,7 +126,7 @@ async function testKey() {
   const bytes = new Uint8Array(await (await c.convertToBlob({ type: 'image/png' })).arrayBuffer());
   const { model, lang } = await store.getSettings();
   const out = await generate({
-    model, system: imageSystem(lang), schema: IMAGE_SCHEMA,
+    test:true, signal, model, system: imageSystem(lang), schema: IMAGE_SCHEMA,
     parts: [
       { text: imagePreamble({}) }, { text: 'Image index 0:' },
       { inlineData: { mimeType: 'image/png', data: btoa(String.fromCharCode(...bytes)) } },
@@ -132,7 +139,7 @@ async function testKey() {
 
 const status = async () => ({
   settings: await store.getSettings(),
-  notice: await notice((await store.getSettings()).model),
+  notice: cacheNotice || await notice((await store.getSettings()).model),
   usage: await store.getUsage(),
   key: await store.keyState(),
   cache: await store.cacheCount().catch(() => 0),
@@ -141,12 +148,15 @@ const status = async () => ({
 });
 
 // Yalnızca eklentinin kendi sayfaları (popup) çağırabilir.
+function cancelAll() {
+  for (const group of jobs.values()) for (const ctl of group) ctl.abort();
+}
 const PRIVATE = {
   status,
   // Model yeniden seçilince yoğunluk kaydı silinir: kullanıcı modeli baştan denemek istiyordur.
   saveSettings: async (m) => { await store.saveSettings(m.patch); if (m.patch?.model) await clearBusy(); return status(); },
-  setKey: async (m) => { await store.setKey(String(m.key || '').trim(), !!m.remember); await clearBusy(); return status(); },
-  clearKey: async () => { await store.clearKey(); return status(); },
+  setKey: async (m) => { cancelAll(); await store.setKey(String(m.key || '').trim(), !!m.remember); await clearBusy(); return status(); },
+  clearKey: async () => { cancelAll(); await store.clearKey(); return status(); },
   clearCache: async () => { await store.cacheClear(); return status(); },
   testKey,
 };
@@ -154,6 +164,18 @@ const PRIVATE = {
 // İçerik betiği de çağırabilir; hiçbiri anahtarı döndürmez. Dili sayfa bildirir: ayar başka
 // sekmede değişse de süren sayfa başladığı dilde kalır.
 const PUBLIC = {
+  budget: async () => {
+    const {requests} = await store.getUsage();
+    const {dailyLimit,model} = await store.getSettings();
+    return {ratio: requests / dailyLimit, requests, dailyLimit, note: cacheNotice || await notice(model), model: await available(model)};
+  },
+  translateBubble: async (m,signal) => {
+    const {model,retryBubble} = await store.getSettings();
+    if (!retryBubble) throw new ApiError('disabled','Balon betası kapalı.');
+    const res = await generate({model,signal,system:textSystem(validLang(m.lang))+' Give a fresh natural alternative translation of this comic balloon.',schema:TEXT_SCHEMA,
+      parts:[{text:JSON.stringify([{i:0,t:str(m.original,1500)}])}]});
+    return str(res?.[0]?.t,3000);
+  },
   config: async () => ({ ...(await store.getSettings()), hasKey: (await store.keyState()) !== 'none' }),
   cacheGet: async (m) => {
     const { model } = await store.getSettings();
@@ -176,7 +198,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (!fn) return;
   const tab = sender.tab?.id;
   const ctl = new AbortController();
-  const tracked = msg.type.startsWith('translate');
+  const tracked = msg.type.startsWith('translate') || msg.type === 'testKey';
   if (tracked) {
     if (!jobs.has(tab)) jobs.set(tab, new Set());
     jobs.get(tab).add(ctl);

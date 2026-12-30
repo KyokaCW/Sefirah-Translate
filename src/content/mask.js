@@ -115,7 +115,7 @@
     }
   }
 
-  function search(img, box, bg, block, claimed, near, win) {
+  function search(img, box, bg, block, claimed, near, win, anchor) {
     const { data, width, height } = img;
     const bw = box.x1 - box.x0, bh = box.y1 - box.y0;
     const ww = win.x1 - win.x0, wh = win.y1 - win.y0;
@@ -128,12 +128,19 @@
     const cut = (c) => (c.x0 === 0 && win.x0 > 0) || (c.y0 === 0 && win.y0 > 0) || (c.x1 === ww && win.x1 < width) || (c.y1 === wh && win.y1 < height);
     const free = list.filter((c) => {
       const cx = (c.x0 + c.x1) / 2, cy = (c.y0 + c.y1) / 2;
+      // Birleşik balonlarda aynı satırdaki komşu metni ve balon çizgisini dışarıda tut.
+      if (anchor) {
+        const h = anchor.glyph;
+        const pad = (c.y1 - c.y0 < h * 0.6 ? 1.8 : 0.65) * h;
+        if (cx < local.x0 - pad || cx > local.x1 + pad || cy < local.y0 - h * 0.35 ||
+            cy > local.y1 + h * 0.35 || c.y1 - c.y0 > h * 1.8) return false;
+      }
       return !cut(c) && !taken.some((t) => cx > t.x0 && cx < t.x1 && cy > t.y0 && cy < t.y1);
     });
     const maxH = Math.max(140, bh * 0.8);
     const glyphs = free.filter((c) => {
       const w = c.x1 - c.x0, h = c.y1 - c.y0;
-      return h >= 8 && h <= maxH && w <= h * 9 && c.n >= 12 && c.n / (w * h) > 0.1;
+      return h >= (anchor ? Math.min(8, anchor.glyph * 0.7) : 8) && h <= maxH && w <= h * 9 && c.n >= 12 && c.n / (w * h) > 0.1;
     }).sort((p, q) => p.x0 - q.x0);
     // Bu kadar çok öbek yazı değil, taramalı çizimdir; tek tek karşılaştırmak sayfayı dondurur.
     if (glyphs.length > 1200) return null;
@@ -207,7 +214,7 @@
         all++; if (!id) n++;
       }
       const size = (b.x1 - b.x0) * (b.y1 - b.y0);
-      return (!all || n / all >= 0.7) && inside / size >= 0.2 && foreign / size < 0.05;
+      return (!all || n / all >= 0.7) && (anchor?.n === 1 || inside / size >= 0.2) && foreign / size < 0.05;
     };
     let best = null;
     for (const p of paras) {
@@ -439,7 +446,50 @@
       text.add(c);
       if (h > glyph * 0.6) extra++;
     }
-    hit.partial = extra > Math.max(3, letters(block.original || '') * 0.25);
+    hit.partial = extra >= 2;
+  }
+
+  const isBalloon = (block) => block.type === 'speech' || block.type === 'thought';
+
+  const globalBox = (b, win) => ({
+    x0: b.x0 + win.x0, x1: b.x1 + win.x0, y0: b.y0 + win.y0, y1: b.y1 + win.y0,
+  });
+
+  // Düşük kontrastta genel aramayı koru. Kutu yüksekliğinden uydurulmuş bir
+  // puntoyu veya komşu çizimi harf ölçümü olarak kullanma.
+  function plausible(img, hit, box, block) {
+    const bounds = globalBox(union([...hit.text]), hit.win);
+    const h = quantile(hit.heights, 0.5);
+    const want = letters(block.original || '');
+    if (h > Math.max(64, img.width * 0.12)) return false;
+    const chars = [...hit.text].filter((c) => c.y1 - c.y0 >= h * 0.55 && c.y1 - c.y0 <= h * 1.65);
+    if (!chars.length || (want && chars.length > want * 2.5 + 2)) return false;
+    // Çevredeki desen tek bir bileşen hâlinde balonun kendisini seçmiş olabilir.
+    if (chars.length === 1 && h > Math.max(48, (box.y1 - box.y0) * 0.78) && bounds.x1 - bounds.x0 >= h) return false;
+    if (bounds.x1 - bounds.x0 > (box.x1 - box.x0) * 1.6 + h * 2) return false;
+    return W.overlap(bounds, box) > 0.1;
+  }
+
+  // Model tüm balonu işaretlemiş veya satır sonlarını atlamış olabilir.
+  // Konumla birlikte harf sayısını da karşılaştır; komşunun metnini sahiplenme.
+  function matchCandidate(img, box, block, claimed, near) {
+    const want = letters(block.original || '');
+    let best = null, score = 0;
+    for (const c of candidates(img)) {
+      const b = c.box, h = c.glyph;
+      if (c.n === 1 && want !== 1) continue;
+      if (claimed.some((o) => W.overlap(o, b) > 0.3)) continue;
+      const d = Math.hypot(gap1(box.x0, box.x1, b.x0, b.x1), gap1(box.y0, box.y1, b.y0, b.y1));
+      const ratio = Math.min(want, c.n) / Math.max(want, c.n);
+      const ov = W.overlap(box, b);
+      if (!ov || d > h * 2.5 || ratio < (ov > 0.6 ? 0.36 : 0.6)) continue;
+      if (near.some((o) => W.overlap(o.box, b) > ov + 0.25 && Math.abs(letters(o.original || '') - c.n) <= Math.abs(want - c.n))) continue;
+      const center = Math.hypot((box.x0 + box.x1 - b.x0 - b.x1) / 2, (box.y0 + box.y1 - b.y0 - b.y1) / 2);
+      if (center > h * 5 + Math.hypot(b.x1 - b.x0, b.y1 - b.y0)) continue;
+      const s = 0.45 * ratio + 0.3 * ov + 0.25 / (1 + center / (h * 2)) - 0.08 * d / h;
+      if (s > score) { best = c; score = s; }
+    }
+    return best;
   }
 
   /* img: {data,width,height} parça görüntüsü; block: {box(px), type, original, lines}
@@ -450,7 +500,31 @@
     const { data, width, height } = img;
     const box = clampBox(block.box, width, height);
     const bw = box.x1 - box.x0, bh = box.y1 - box.y0;
-    if (bw < 6 || bh < 6) return null;
+    const balloon = isBalloon(block);
+    if (bh < 6 || bw < 1 || (bw < 6 && !balloon)) return null;
+    if (balloon && !letters(block.original || '')) return null;
+    // En az bir harf adayının model kutusuna değmesi gerekir.
+    const touches = hit => [...hit.text].some(c => W.overlap(globalBox(c, hit.win), box) > 0);
+    const anchor = balloon && matchCandidate(img, box, block, claimed, near);
+    if (anchor) {
+      const b = anchor.box;
+      const bg = dominant(img, clampBox(grow(b, 4), width, height), b);
+      const win = clampBox(grow(b, anchor.glyph * 3), width, height);
+      const hit = search(img, b, bg, { ...block, lines: anchor.lines.length }, claimed, near, win, anchor);
+      if (hit && touches(hit)) {
+        hit.heights = hit.lines.map((l) => Math.min(l.h, anchor.glyph * 1.2));
+        const want = letters(block.original || '');
+        // Okuma ya da maske bir satırı atladıysa kalan metni silmeden ikinci bakış iste.
+        const matched = hit.lines.map((l) => globalBox(l, hit.win));
+        const extraLine = anchor.lines.length > (block.lines || 1);
+        // Model iki ayrı öbeği tek metin döndürdüyse çeviriyi birine sıkıştırma.
+        const combined = anchor.n < want * 0.72 && candidates(img).some((c) =>
+          c !== anchor && W.overlap(c.box, box) > 0.6 && Math.abs(anchor.n + c.n - want) < want * 0.2);
+        hit.partial = combined || anchor.n >= Math.max(want + 2, want * (extraLine ? 1.4 : 1.75)) ||
+          anchor.lines.some((row) => !matched.some((line) => W.overlap(row, line) > 0.5));
+        return build(img, block, hit, claimed);
+      }
+    }
     const ring = clampBox(grow(box, 6), width, height);
     const wide = clampBox(grow(box, bw * 0.3, Math.max(40, bh * 0.8)), width, height);
     const bgs = [];
@@ -461,12 +535,15 @@
     for (const c of bgs) { const l = locate(img, box, c, block, claimed, near); if (l && (!hit || l.score > hit.score)) hit = l; }
     if (hit) {
       hit.heights = hit.lines.map((l) => l.h);
+      if (balloon && (!touches(hit) || !plausible(img, hit, box, block))) return null;
       sweep(img, block, hit, near);
       return build(img, block, hit, claimed);
     }
     // Paragraf bulunamadı: çok küçük ya da seyrek harfler için kutunun içine bak.
     const inner = inBox(img, block, box, claimed);
-    if (inner?.text) return build(img, block, inner, claimed);
+    if (inner?.text && (!balloon || (touches(inner) && plausible(img, inner, box, block)))) return build(img, block, inner, claimed);
+    // Balonda güvenilir bir harf maskesi yoksa ikinci okumaya bırak.
+    if (balloon) return null;
     // Düz zeminde yazı yoksa kutu yanlış yerdedir: dokunma. Karmaşık zeminde katman göster.
     const same = (c, i) => Math.max(Math.abs(data[i] - c[0]), Math.abs(data[i + 1] - c[1]), Math.abs(data[i + 2] - c[2])) <= TOL;
     let n = 0;
@@ -586,7 +663,7 @@
      çizime veya komşu yazıya kadar olan boşluğu ölçer. */
   function freeArea(img, block, tb, others, dev, isOwn, glyph) {
     const { width, height } = img;
-    const balloon = block.type === 'speech' || block.type === 'thought';
+    const balloon = isBalloon(block);
     const tw = tb.x1 - tb.x0, th = tb.y1 - tb.y0;
     const lim = clampBox(
       grow(tb, balloon ? Math.max(tw * 0.6, glyph * 2) : Math.max(tw * 0.2, glyph), balloon ? Math.max(th * 0.7, glyph * 1.5) : Math.max(th * 0.5, glyph)),
@@ -642,50 +719,96 @@
     return true;
   }
 
-  /* Çevrilmiş kutuların dışında, yan yana dizilmiş harfe benzeyen en az beş öbek var mı?
-     OCR değildir; yalnızca ikinci bakış istemeye değer mi diye bakar. y0-y1: parçanın kendi bölümü. */
-  function missingText(img, blocks, y0 = 0, y1 = img.height) {
+  // Parça pikselleri değişmez. İkinci okumada da yalnızca küçük satır kutularını sakla.
+  const detected = new WeakMap();
+  function candidates(img) {
+    if (detected.has(img)) return detected.get(img);
     const { data, width, height } = img;
-    const step = Math.max(1, Math.ceil(width / 1000));
+    const step = Math.max(1, Math.ceil(Math.sqrt(width * height / 3000000)));
     const w = Math.floor(width / step), h = Math.floor(height / step);
-    if (w * h > 3000000) return false;
     const gray = new Uint8Array(w * h);
     for (let k = 0; k < w * h; k++) {
       const i = (((k / w) | 0) * step * width + (k % w) * step) * 4;
       gray[k] = (data[i] * 3 + data[i + 1] * 6 + data[i + 2]) / 10;
     }
-    const seen = (isInk, isGround) => {
+    const result = [];
+    // Açık ve koyu zeminler. Önce ortak taban çizgisini, sonra ortalanmış satırları bul.
+    for (const light of [true, false]) {
       const ink = new Uint8Array(w * h);
-      for (let k = 0; k < ink.length; k++) if (isInk(k)) ink[k] = 1;
-      const rows = new Map();
-      for (const c of components(ink, w, h).list) {
+      for (let k = 0; k < ink.length; k++) ink[k] = light ? gray[k] < 145 : gray[k] > 160;
+      const clean = (b, pad) => {
+        let n = 0, total = 0;
+        for (let y = Math.max(0, b.y0 - pad); y < Math.min(h, b.y1 + pad); y++) {
+          for (let x = Math.max(0, b.x0 - pad); x < Math.min(w, b.x1 + pad); x++) {
+            if (x >= b.x0 && x < b.x1 && y >= b.y0 && y < b.y1) continue;
+            total++;
+            if (light ? gray[y * w + x] > 207 : gray[y * w + x] < 90) n++;
+          }
+        }
+        return total && n / total;
+      };
+      const chars = components(ink, w, h).list.filter((c) => {
         const cw = c.x1 - c.x0, ch = c.y1 - c.y0;
-        if (c.edge || ch < 8 / step || ch > 64 / step || cw < 2 || cw > ch * 1.7 || c.n < 6 || c.n / (cw * ch) < 0.12) continue;
-        const x = ((c.x0 + c.x1) * step) / 2, y = ((c.y0 + c.y1) * step) / 2;
-        if (y < y0 || y > y1 || blocks.some((b) => x >= b.x0 - 24 && x <= b.x1 + 24 && y >= b.y0 - 18 && y <= b.y1 + 18)) continue;
-        let ground = 0, total = 0;
-        for (let yy = Math.max(0, c.y0 - 3); yy < Math.min(h, c.y1 + 3); yy++) for (let xx = Math.max(0, c.x0 - 3); xx < Math.min(w, c.x1 + 3); xx++) {
-          if (xx >= c.x0 && xx < c.x1 && yy >= c.y0 && yy < c.y1) continue;
-          total++;
-          if (isGround(yy * w + xx)) ground++;
+        return !c.edge && ch >= Math.max(5, 7 / step) && ch <= 96 && cw <= ch * 2.5 &&
+          c.n >= 7 && c.n >= cw * ch * 0.13 && clean(c, 2) >= 0.57;
+      }).sort((a, b) => a.x0 - b.x0);
+      if (chars.length > 4000) continue;
+      const rows = groups(chars.length, (join) => {
+        for (let i = 0; i < chars.length; i++) {
+          const a = chars[i], ah = a.y1 - a.y0;
+          for (let j = i + 1; j < chars.length; j++) {
+            const b = chars[j], bh = b.y1 - b.y0;
+            if (b.x0 - a.x1 > ah * 1.6) break;
+            if (b.x0 - a.x1 > Math.max(ah, bh) * 0.87 || Math.min(ah, bh) < Math.max(ah, bh) * 0.55) continue;
+            if (share01(a.y0, a.y1, b.y0, b.y1) >= 0.7 && Math.abs(a.y1 - b.y1) < Math.max(ah, bh) * 0.36) join(i, j);
+          }
         }
-        if (ground / total < 0.7) continue;
-        const row = Math.round(c.y1 / 6);
-        if (!rows.has(row)) rows.set(row, []);
-        rows.get(row).push(c);
-      }
-      for (const [row, cs] of rows) {
-        const line = [...cs, ...(rows.get(row + 1) || [])].sort((a, b) => a.x0 - b.x0);
-        let count = 1;
-        for (let i = 1; i < line.length; i++) {
-          const a = line[i - 1], b = line[i], ah = a.y1 - a.y0, bh = b.y1 - b.y0;
-          count = b.x0 - a.x1 <= Math.max(ah, bh) * 1.5 && b.x0 >= a.x0 && Math.min(ah, bh) >= Math.max(ah, bh) * 0.6 ? count + 1 : 1;
-          if (count >= 5) return true;
+      }).map((ids) => {
+        const cs = ids.map((i) => chars[i]);
+        const b = union(cs), size = quantile(cs.map((c) => c.y1 - c.y0), 0.6);
+        const n = cs.reduce((sum, c) => sum + Math.max(1, Math.round((c.x1 - c.x0) / size)), 0);
+        return { ...b, size, n };
+      }).filter((r) => r.y1 - r.y0 <= r.size * 1.6 && (r.n === 1 || clean(r, 2) >= 0.75)).sort((a, b) => a.y0 - b.y0);
+      const paragraphs = groups(rows.length, (join) => {
+        for (let i = 0; i < rows.length; i++) {
+          const a = rows[i];
+          for (let j = i + 1; j < rows.length; j++) {
+            const b = rows[j], size = Math.max(a.size, b.size);
+            if (b.y0 - a.y1 > a.size * 1.5) break;
+            if (b.y0 - a.y1 > size * 0.9 || b.y0 < a.y1 - size * 0.25 || Math.min(a.size, b.size) < size * 0.6) continue;
+            if (share01(a.x0, a.x1, b.x0, b.x1) < 0.52) continue;
+            const x = Math.floor((Math.max(a.x0, b.x0) + Math.min(a.x1, b.x1)) / 2);
+            let wall = false;
+            for (let y = a.y1; y < b.y0; y++) if (ink[y * w + x]) wall = true;
+            if (!wall) join(i, j);
+          }
         }
+      });
+      for (const ids of paragraphs) {
+        const lines = ids.map((i) => rows[i]);
+        const n = lines.reduce((s, l) => s + l.n, 0), b = union(lines);
+        if (n < 4 && clean(grow(b, 1), 4) < 0.9) continue;
+        // Tek harfte yalnızca geniş ve düz bir boşluğun ortasındaki izi kabul et.
+        if (n === 1) {
+          if (clean(grow(b, 1), Math.max(6, lines[0].size)) < 0.985) continue;
+        } else if (n < 4 && lines.length === 1 && b.x1 - b.x0 < (b.y1 - b.y0) * 0.65) continue;
+        const scale = (r) => ({ x0: r.x0 * step, y0: r.y0 * step, x1: r.x1 * step, y1: r.y1 * step });
+        result.push({ box: scale(b), glyph: step * quantile(lines.map((l) => l.size), 0.5), n, lines: lines.map(scale) });
       }
-      return false;
-    };
-    return seen((k) => gray[k] < 135, (k) => gray[k] > 200) || seen((k) => gray[k] > 175, (k) => gray[k] < 100);
+    }
+    detected.set(img, result);
+    return result;
   }
-  Object.assign(W, { analyze, strokeOf, isBlank, contrast, unhex, missingText });
+
+  function localCandidates(img) {
+    return candidates(img).map(({ box }) => ({ ...box }));
+  }
+
+  function missingText(img, blocks, y0 = 0, y1 = img.height) {
+    return candidates(img).some(({ lines }) => lines.some((l) => {
+      const y = (l.y0 + l.y1) / 2;
+      return y >= y0 && y < y1 && !blocks.some((b) => W.overlap(l, grow(b, 5)) > 0.5);
+    }));
+  }
+  Object.assign(W, { analyze, strokeOf, isBlank, contrast, unhex, missingText, localCandidates });
 })();

@@ -138,21 +138,26 @@
       f.el.remove(); this.frames.delete(img); this.ro.unobserve(img);
     }
 
-    // Önce balonun boş alanı. Alan dar ölçülmüşse özgün yazının kendi dikdörtgeni, en son küçük punto ve
-    // zorunlu bölme denenir: okunur küçük yazı, İngilizce kalmasından iyidir.
+    // Balonda küçük punto ve zorunlu bölme de ölçülmüş iç alana uymalı.
+    // Diğer yazılarda özgün dikdörtgen alternatif yerleşim alanıdır.
     fit(b, m, base, scale) {
-      const max = base * 1.05 * scale, t = b.translation;
+      const balloon = b.type === 'speech' || b.type === 'thought';
+      const max = base * (balloon ? 1 : 1.05) * scale, t = b.translation;
       const size = { max, soft: Math.min(max, base * 0.72), min: Math.min(max, Math.max(9, base * 0.4)) };
       const first = W.fitText(t, b.area, size, m, this.rules);
-      if (first && first.size > max * 0.6) return first;
-      const [bw, bh] = [b.box.x1 - b.box.x0, b.box.y1 - b.box.y0];
-      const y0 = Math.floor(b.box.y0 - 3), y1 = b.box.y1 + 3;
-      const own = { cx: (b.box.x0 + b.box.x1) / 2, cy: (b.box.y0 + b.box.y1) / 2, y0, y1, top: y0, half: new Float32Array(Math.ceil(bh) + 8).fill(bw / 2 + 3) };
-      const second = W.fitText(t, own, size, m, this.rules);
-      if (first || second) return second && second.size > (first?.size || 0) * 1.25 ? second : first || second;
-      const tiny = { max: Math.min(max, 12), soft: 8, min: 6 };
-      for (const area of [b.area, own]) { const r = W.fitText(t, area, tiny, m, this.rules); if (r) return r; }
-      return this.rules.rtl ? null : W.fitText(t, own, tiny, m, { ...this.rules, split: this.rules.split === 'char' ? 'char' : 'any' });
+      if (first && (balloon || first.size > max * 0.6)) return first;
+      const areas = [b.area];
+      if (!balloon) {
+        const [bw, bh] = [b.box.x1 - b.box.x0, b.box.y1 - b.box.y0];
+        const y0 = Math.floor(b.box.y0 - 3), y1 = b.box.y1 + 3;
+        const own = { cx: (b.box.x0 + b.box.x1) / 2, cy: (b.box.y0 + b.box.y1) / 2, y0, y1, top: y0, half: new Float32Array(Math.ceil(bh) + 8).fill(bw / 2 + 3) };
+        const second = W.fitText(t, own, size, m, this.rules);
+        if (first || second) return second && second.size > (first?.size || 0) * 1.25 ? second : first || second;
+        areas.push(own);
+      }
+      const tiny = { max: Math.min(max, 12), soft: Math.min(max, 8), min: 6 };
+      for (const area of areas) { const r = W.fitText(t, area, tiny, m, this.rules); if (r) return r; }
+      return this.rules.rtl ? null : W.fitText(t, areas.at(-1), tiny, m, { ...this.rules, split: this.rules.split === 'char' ? 'char' : 'any' });
     }
 
     draw(f, b, scale) {
@@ -190,6 +195,16 @@
         sp.textContent = l.text;
         t.append(sp);
       }
+      const title = svg('title', {});
+      title.textContent = b.original;
+      t.prepend(title);
+      css(t, {'pointer-events':'bounding-box',cursor:'help'});
+      t.addEventListener('click', e => {
+        if (e.isTrusted && e.altKey && W.retryEnabled?.()) {
+          e.preventDefault(); e.stopPropagation();
+          W.retryBubble(f,b);
+        }
+      });
       s.append(t);
       kids.push(s);
       if (b.confidence < 0.75) {

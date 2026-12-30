@@ -6,10 +6,11 @@
 <link rel="stylesheet" href="popup.css">
 </head>
 <body>
-<header><h1>Webtoon Çevirmen</h1></header>
+<header class="row"><h1>Sefirah</h1><a href="https://github.com/KyokaCW/Sefirah-Translate/releases/latest" target="_blank" rel="noreferrer">0.7.1 · Son sürüme bak ↗</a></header>
+<p id="releaseStatus" role="status" class="muted"></p>
 
 <main>
-  <label class="col"><span>Hedef dil</span><select id="lang"></select></label>
+  <label class="col"><span>Otomatik algıla → Hedef dil</span><select id="lang"></select></label>
   <button id="start" class="primary">Türkçeye Çevir</button>
   <div class="pair">
     <button id="toggle" disabled>Orijinali Göster</button>
@@ -24,19 +25,31 @@
   </div>
 
   <label class="row"><span>Kaydırdıkça otomatik çevir</span><input id="auto" type="checkbox" class="switch"></label>
-  <label class="row"><span>Sayfadaki yazıları da çevir</span><input id="pageText" type="checkbox" class="switch"></label>
+  <p class="muted">Seçilen görseller çeviri için Gemini’ye gönderilir.</p>
+</main>
+<details><summary>Okuma ve görünüm</summary>
+  <label class="row"><span>Sayfada ilerlemeyi göster</span><input id="hud" type="checkbox" class="switch"></label>
+  <label class="row"><span>Görünür sayfa metnini de Gemini’ye gönder</span><input id="pageText" type="checkbox" class="switch"></label>
   <label class="col"><span>Çeviri metin boyutu <output id="scaleOut"></output></span>
     <input id="fontScale" type="range" min="70" max="140" step="5"></label>
-</main>
-
+</details>
+<details><summary>Deneysel özellikler · Beta</summary>
+  <label class="row">Tek balonu yeniden çevir<input id="retryBubble" type="checkbox" class="switch"></label>
+  <p class="muted">Özgün yazı için üzerine gel. Alt + tık ile algılanan metni yeniden gönder. Kota kullanır, sonuç geçicidir.</p>
+  <label class="row">OffscreenCanvas ile JPEG hazırla<input id="offscreen" type="checkbox" class="switch"></label>
+  <p class="muted">Tarayıcıda alternatif görsel kodlama. Çeviri yine Gemini ile yapılır.</p>
+</details>
 <section id="usage">
-  <div class="row"><span>Bugünkü istek</span><b id="req"></b></div>
+  <div class="row"><span>Bugünkü yerel deneme</span><b id="req"></b></div>
   <progress id="reqBar" max="1" value="0"></progress>
+  <p id="left"></p><p id="breakdown" class="muted"></p>
+  <label class="row">Akıllı ön okuma ve tasarruf<input id="smart" type="checkbox" class="switch"></label>
+  <p class="muted">Cihaz günü esas alınır. Google proje kotası farklı olabilir. %90’da yalnızca görünür alan çevrilir.</p>
   <p id="cost" class="muted"></p>
 </section>
 
 <details id="settings">
-  <summary>Ayarlar</summary>
+  <summary>API anahtarı, model ve sınırlar</summary>
   <form id="keyForm">
     <label class="col"><span>Gemini API anahtarı <em id="keyState"></em></span>
       <input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="Anahtarını buraya yapıştır"></label>
@@ -47,9 +60,15 @@
     <p id="keyMsg" class="muted" role="status"></p>
     <p class="muted"><a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">Google AI Studio'dan anahtar al</a></p>
   </form>
-  <label class="col"><span>Model</span><select id="model"></select></label>
+  <label class="col"><span>Başlangıç modeli</span><select id="model"></select></label>
+  <p class="muted">Geçiş sırası 3.5 Flash-Lite → 3.1 Flash-Lite → Helium</p>
   <label class="row"><span>Günlük istek sınırı</span><input id="dailyLimit" type="number" min="1" max="5000"></label>
   <div class="row"><span>Önbellek: <span id="cache"></span></span><button id="clearCache">Temizle</button></div>
+</details>
+<details><summary>GitHub sürüm kontrolü</summary>
+  <label class="row">Menü açıldığında günde bir kontrol et<input class="switch" id="autoCheck" type="checkbox"></label>
+  <p class="muted">GitHub bağlantı adresini görür. Yalnızca sürüm bilgisi alınır. Kurulum elle yapılır.</p>
+  <button id="checkRelease">Şimdi kontrol et</button>
 </details>
 <script type="module" src="popup.js"></script>
 </body>

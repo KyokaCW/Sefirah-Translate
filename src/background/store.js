@@ -16,18 +16,19 @@ export const MODELS = {
     label: 'Gemini Helium (daha güçlü)',
     thinking: 'LOW',
     price: { in: 1.5, out: 7.5 },
-    next: 'gemini-3.5-flash-lite',
+
   },
   'gemini-3.1-flash-lite': { // Google bunu 7 Mayıs 2027'de kapatacak.
     label: 'Gemini 3.1 Flash-Lite (yedek)',
     thinking: 'LOW',
+    next: 'gemini-helium',
     price: { in: 0.25, out: 1.5 },
   },
 };
 
 export const DEFAULTS = {
   auto: true,
-  pageText: true,
+  pageText: false, hud: true, retryBubble: false, offscreen: false, smart: true,
   fontScale: 1,
   model: 'gemini-3.5-flash-lite',
   lang: DEFAULT_LANG,
@@ -51,6 +52,9 @@ export async function getSettings() {
 
 export async function saveSettings(patch) {
   const s = await getSettings();
+  for (const k of ['hud','retryBubble','offscreen','smart']) {
+    if (typeof patch[k] === 'boolean') s[k] = patch[k];
+  }
   if (typeof patch.auto === 'boolean') s.auto = patch.auto;
   if (typeof patch.pageText === 'boolean') s.pageText = patch.pageText;
   if (Number.isFinite(patch.fontScale)) s.fontScale = Math.min(1.4, Math.max(0.7, patch.fontScale));
@@ -102,12 +106,19 @@ let chain = Promise.resolve();
 const serial = (fn) => (chain = chain.then(fn, fn));
 
 // Sınır dolmadıysa bir istek hakkı ayırır. Paralel istekler sırayla sayılır.
-export const reserveRequest = () =>
+export const reserveRequest = (model, signal) =>
   serial(async () => {
     const [u, s] = [await getUsage(), await getSettings()];
-    if (u.requests >= s.dailyLimit) return false;
+    if (signal?.aborted || u.requests >= s.dailyLimit) return false;
+    const before = structuredClone(u);
     u.requests++;
+    u.models ??= {};
+    u.models[model] = (u.models[model] || 0) + 1;
     await chrome.storage.local.set({ usage: u });
+    if (signal?.aborted) {
+      await chrome.storage.local.set({usage:before});
+      return false;
+    }
     return true;
   });
 
@@ -140,7 +151,7 @@ const os = async (mode) => (await db()).transaction('cache', mode).objectStore('
 
 export async function cacheGet(keys) {
   const s = await os('readonly');
-  return Promise.all(keys.map(async (k) => (await req(s.get(k)))?.v ?? null));
+  return Promise.all(keys.map(async (k) => { const hit = await req(s.get(k)); return hit?.t > Date.now()-MAX_AGE ? hit.v : null; }));
 }
 export async function cacheSet(entries) {
   const s = await os('readwrite');

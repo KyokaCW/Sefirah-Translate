@@ -39,3 +39,15 @@ input[type=number] { width: 84px; }
 em { font-style: normal; color: var(--accent); }
 a { color: var(--accent); }
 @media (prefers-reduced-motion: reduce) { .switch, .switch::after { transition: none; } }
+:root { --bg:#080d0b; --card:#111c18; --line:#25372f; --accent:#59e8a7; --muted:#aac0b6 }
+body { width:356px; padding:16px; background:linear-gradient(155deg,#10281e,transparent 200px),var(--bg) }
+header { margin-bottom:16px }
+h1 { margin:0; color:var(--accent); font-size:19px; letter-spacing:-.6px }
+header a { font-size:12px; text-decoration:none }
+button, button.primary, #statusBox, select { border-radius:11px }
+button.primary { font-size:14px; font-weight:700 }
+#statusBox { border:1px solid var(--line); padding:12px; overflow-wrap:anywhere }
+summary { padding:3px 0 }
+summary::marker, #left { color:var(--accent) }
+#left { font-size:12px }
+@media(prefers-reduced-motion:reduce){* ,*::after{transition:none!important}}

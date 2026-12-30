@@ -23,7 +23,7 @@
           const known = this.nodes.get(n);
           if (known && known.tries > 1 && (n.nodeValue === known.tr || n.nodeValue === known.orig)) continue;
           const t = n.nodeValue.trim();
-          if (t.length < 2 || t.length > 1500 || !/[A-Za-z]{2}/.test(t)) continue;
+          if (!t.length || t.length > 1500 || !/\p{L}/u.test(t)) continue;
           const p = n.parentElement;
           const r = p.getBoundingClientRect();
           if (!r.width || r.bottom < 0 || r.top > vh || r.right < 0 || r.left > innerWidth || !p.checkVisibility({ visibilityProperty: true, opacityProperty: true })) continue;
@@ -35,11 +35,12 @@
       return out;
     }
 
-    async run(ask) {
-      const nodes = this.collect();
+    async run(ask, selection, valid = () => true) {
+      const nodes = selection ? selection.filter(([n,t])=>n.isConnected && n.nodeValue===t).map(([n])=>n) : this.collect();
       if (!nodes.length) return;
       const orig = nodes.map((n) => n.nodeValue);
       const res = await ask(orig.map((t) => t.trim()));
+      if (!valid()) return;
       nodes.forEach((n, i) => {
         if (n.nodeValue !== orig[i]) return; // bu arada sayfa değiştirdi
         const tries = (this.nodes.get(n)?.tries || 0) + 1;

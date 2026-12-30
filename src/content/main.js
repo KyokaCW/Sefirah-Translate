@@ -4,8 +4,24 @@
   if (W.alive?.()) return;
   W.alive = () => { try { return !!chrome.runtime?.id; } catch { return false; } };
 
-  const NEAR = 4;            // çevrilmemiş parça bu kadar ekran yaklaşınca sıradaki istek gider
-  const AHEAD = 7;         // isteği doldurmak için en çok bu kadar ekran ileriye bakılır
+  let speed = 0, lastY = scrollY, lastTime = performance.now();
+  addEventListener('scroll', () => {
+    const now = performance.now();
+    speed = Math.abs(scrollY-lastY)*1000 / (innerHeight*Math.max(16,now-lastTime));
+    lastTime = now; lastY = scrollY;
+  }, {passive:true});
+  function distance() {
+    if (!S.cfg.auto || document.hidden) return 0;
+    if (!S.cfg.smart) return 4;
+    const rate = performance.now()-lastTime > 1400 ? 0 : speed;
+    if (rate > 5 || S.ratio >= .9) return 0;
+    if (S.ratio >= .8) return 1;
+    if (S.ratio >= .6 || rate < .4) return 2;
+    return rate > 2 ? 6 : 4;
+  }
+  let controller = new AbortController();
+  const current = c => c.it.el.isConnected && S.chunks.get(c.it.el) === c.entry &&
+    (S.adapter.id === 'webtoons' && c.it.el.dataset.url || c.it.el.currentSrc || c.it.el.src) === c.it.url;
   const MAX_JOBS = 3;
   const PER_REQUEST = 3;     // bir istekte en çok kaç parça
   const LOW = 0.2;            // bunun altındaki güvende orijinal korunur; 0.75 altı turuncu nokta alır
@@ -19,7 +35,7 @@
     chunks: new Map(),       // img -> {w, h, list:[chunk]}
     picked: null,            // otomatik kapalıyken başlatma anında görünen parçalar
     lines: new Map(), glossary: new Map(),
-    jobs: 0, run: 0, textBusy: false,
+    hits: 0, ratio: 0, jobs: 0, run: 0, textBusy: false,
     counts: { blocks: 0, low: 0, nofit: 0, failed: 0 },
   };
 
@@ -35,10 +51,10 @@
   function bitmap(url) {
     let p = bitmaps.get(url);
     if (!p) {
-      p = fetch(url, { credentials: 'omit' })
+      p = fetch(url, { credentials: 'omit', signal: AbortSignal.any([controller.signal,AbortSignal.timeout(20000)]) })
         .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.blob(); })
         .then(createImageBitmap);
-      p.catch(() => bitmaps.delete(url));
+      p.catch(() => { if (bitmaps.get(url) === p) bitmaps.delete(url); });
     } else bitmaps.delete(url);
     bitmaps.set(url, p);
     if (bitmaps.size > 8) {
@@ -113,7 +129,17 @@
       g.drawImage(cv, 0, 0, s.width, s.height);
       cv = s;
     }
-    const blob = await new Promise((r) => cv.toBlob(r, 'image/jpeg', 0.9));
+    let blob;
+    if (S.cfg.offscreen && globalThis.OffscreenCanvas) {
+      try {
+        const surface = new OffscreenCanvas(cv.width,cv.height);
+        surface.getContext('2d').drawImage(cv,0,0);
+        blob = await surface.convertToBlob({type:'image/jpeg',quality:.9});
+        S.encoder = 'OffscreenCanvas';
+      } catch { S.encoder = 'Canvas (yedek)'; }
+    }
+    if (!blob) blob = await new Promise(r => cv.toBlob(r,'image/jpeg',.9));
+    if (!blob) throw new Error('JPEG');
     const url = await new Promise((res, rej) => {
       const f = new FileReader();
       f.onload = () => res(f.result); f.onerror = () => rej(f.error);
@@ -135,7 +161,7 @@
     for (const b of all) {
       if (cutOff(c, b.box)) continue;
       const twin = c.placed.find((o) => W.sameText(o, b) || (second && W.sameBlock(o, b)));
-      if (twin && !(second && twin.partial && b.original.length > twin.original.length * 1.1)) continue;
+      if (twin && !(second && twin.partial)) continue;
       const leave = () => { if (!c.low.some((o) => W.sameText(o, b))) c.low.push({ box: b.box, original: b.original, sure: b.confidence >= LOW }); };
       if (!usable(b)) { leave(); continue; }
       const a = W.analyze(c.pixels, b, c.placed.filter((o) => o !== twin).map((o) => o.box), all.filter((o) => o !== b));
@@ -143,6 +169,10 @@
       if (cutOff(c, a.box)) continue;
       c.low = c.low.filter((o) => !W.sameText(o, b) && W.overlap(o.box, a.box) < 0.3);
       const seat = { box: a.box, original: b.original, partial: a.partial };
+      if (a.partial) {
+        if (!twin) c.placed.push(seat);
+        continue; // Doğrulanmamış maskeyi komşu parçaya da aktarma.
+      }
       const up = (v) => ({ ...v, y0: v.y0 + c.y0, y1: v.y1 + c.y0 });
       const block = {
         ...b, ...a, box: up(a.box),
@@ -168,6 +198,7 @@
   // Yazıyı çizer; aynı yazı zaten çizilmişse onu döndürür. old: sığarsa yerine geçilecek eski çizim.
   function put(c, block, old) {
     const { w, h } = c.entry;
+    if (!current(c)) return null;
     const same = S.layer.find(c.it.el, w, h, block, old);
     if (same) return same;
     const item = S.layer.add(c.it.el, w, h, block, S.cfg.fontScale);
@@ -195,7 +226,7 @@
     }
   }
   function finish(c) {
-    S.counts.low += c.low?.length || 0;
+    S.counts.low += (c.low?.length || 0) + (c.placed?.filter(b=>b.partial).length || 0);
     c.state = 'done';
     c.pixels = c.canvas = c.placed = c.low = null;
   }
@@ -210,7 +241,8 @@
   function wanted() {
     const items = S.adapter.images();
     const vh = innerHeight;
-    const end = vh * (1 + (S.cfg.auto ? AHEAD : 0));
+    const ahead = distance();
+    const end = vh * (1 + ahead);
     const out = [];
     items.forEach((it, i) => {
       const r = it.el.getBoundingClientRect();
@@ -222,7 +254,8 @@
         const [t, b] = [r.top + c.core0 * k, r.top + c.core1 * k];
         if (b < (S.cfg.auto ? -vh : 0) || t > end || (S.picked && !S.picked.has(c))) continue;
         c.visible = t < vh && b > 0;
-        c.near = t < vh * (1 + NEAR);
+        if (!ahead && !c.visible) continue;
+        c.near = t < end;
         out.push(c);
       }
     });
@@ -232,22 +265,34 @@
   const live = (run) => S.phase === 'running' && S.run === run;
 
   async function pump() {
-    if (S.phase !== 'running' || S.original) return;
+    if (document.hidden || S.phase !== 'running' || S.original) return;
+    if (S.jobs) badge();
     if (!W.alive()) { S.phase = 'stopped'; return; }
     if (S.adapter.chapter() !== S.chapter) { stop(); return; }
     const run = S.run;
 
-    while (S.jobs < MAX_JOBS && live(run) && !S.original) {
+    if (S.checking) return;
+    if (!S.jobs && !S.cfg.pageText && !S.refresh && !wanted().some(c=>c.state==='new' && c.near)) return;
+    S.checking = true;
+    try {
+      const info = await call('budget');
+      if (!live(run)) return;
+      S.ratio = info.ratio; S.info = info; S.refresh = false;
+    } catch (e) { if (live(run)) halt(e); return; }
+    finally { S.checking = false; }
+    if (document.hidden || S.original) return;
+    while (S.jobs < (S.cfg.smart && S.ratio >= .8 ? 1 : MAX_JOBS) && live(run) && !S.original) {
       const todo = wanted().filter((c) => c.state === 'new').sort((a,b) => Number(b.visible)-Number(a.visible) || a.order-b.order);
       if (!todo.some((c) => c.near)) break;
       // Görünen parçalar az parçalı, dolayısıyla hızlı istekle; ileridekiler toplu gider.
       const seen = todo.filter((c) => c.visible);
       const batch = seen.length ? seen.slice(0, 1) : todo.slice(0, PER_REQUEST);
       batch.forEach((c) => (c.state = 'busy'));
+      if (!S.jobs) S.stage = 'Görseller hazırlanıyor';
       S.jobs++;
-      work(batch, run).finally(() => { S.jobs--; if (S.layer) useSpares(); badge(); schedule(); });
+      work(batch, run).finally(() => { if (!live(run)) return; S.jobs--; S.refresh = true; if (S.layer) useSpares(); badge(); schedule(); });
     }
-    if (!S.jobs && !wanted().some(c => c.state === 'new' && c.near)) pumpText(run);
+    if (S.cfg.pageText && !S.textBusy && !S.jobs && !wanted().some(c => c.state === 'new' && c.near)) pumpText(run);
     badge();
   }
 
@@ -268,14 +313,15 @@
       const miss = [];
       const repairs = [];
       if (S.run !== run) return;
-      ready.forEach((c, i) => { if (hit[i]) accept(c, hit[i], repairs); else miss.push(c); });
+      ready.forEach((c, i) => { if (!current(c)) { release([c]); return; } if (hit[i]) { S.hits++; accept(c, hit[i], repairs); } else miss.push(c); });
       if (!miss.length) { await repair(repairs, run); return; }
-      if (!live(run)) { release(miss); return; }
+      if (!live(run) || document.hidden || S.original) { release(ready); return; }
       const items = await Promise.all(miss.map(encode));
-      if (!live(run)) { if (S.run === run) release(miss); return; }
+      if (!live(run) || document.hidden || S.original) { if (S.run === run) release(ready); return; }
+      S.stage = "Gemini çeviriyor"; badge();
       const res = await call('translateImages', { items, lang: S.lang, context: context(miss[0].order) });
       if (S.run !== run) return;
-      miss.forEach((c, i) => (res[i]?.error || !res[i] ? fail(c, res[i]?.error || 'Gemini bu parça için yanıt vermedi.') : accept(c, res[i], repairs)));
+      miss.forEach((c, i) => (res[i]?.error || !res[i] ? fail(c, res[i]?.error || 'Gemini bu parça için yanıt vermedi.', 500, res[i]?.terminal) : accept(c, res[i], repairs)));
       await repair(repairs, run);
     } catch (e) {
       if (S.run !== run) return;
@@ -284,32 +330,81 @@
       halt(e);
     }
   }
+  // Tek bir kaçak bölge için yalnızca çevresindeki pikselleri yeniden gönder.
+  // Belirsiz veya birleşik alanlarda sayfanın bağlamını koru.
+  function focusRegion(c, known) {
+    if (c.low.length || c.placed.some(o => o.partial)) return null;
+    const {width, height} = c.pixels;
+    const missing = W.localCandidates(c.pixels).filter(b => {
+      const mid = (b.y0 + b.y1) / 2 + c.y0;
+      return mid >= c.core0 && mid < c.core1 && !known.some(o => W.overlap(o, b) > .5);
+    });
+    if (missing.length !== 1) return null;
+    const b = missing[0];
+    const pad = Math.max(32, Math.min(96, b.y1 - b.y0));
+    const x = Math.max(0, b.x0 - pad), y = Math.max(0, b.y0 - pad);
+    const w = Math.min(width, b.x1 + pad) - x, h = Math.min(height, b.y1 + pad) - y;
+    if (w*h > width*height*.7) return null;
+    return {x,y,w,h,target:b};
+  }
+
+  function cropSource(c, {x,y,w,h}) {
+    const canvas = document.createElement('canvas');
+    const scale = Math.min(3, Math.max(1, 480/Math.max(w,h)));
+    canvas.width = Math.round(w*scale); canvas.height = Math.round(h*scale);
+    canvas.getContext('2d').drawImage(c.canvas,x,y,w,h,0,0,canvas.width,canvas.height);
+    return {canvas};
+  }
+
+  // Önbellekte koordinatlar kırpılmış görsele göre kalır. Çizim için bir kopyayı dönüştür.
+  function restoreRegion(c, result, {x,y,w,h,target}) {
+    const {width,height} = c.pixels;
+    const blocks = result.blocks.map(b => {
+      const [t,l,d,r] = b.box;
+      return {...b,box:[(1000*y+t*h)/height,(1000*x+l*w)/width,
+        (1000*y+d*h)/height,(1000*x+r*w)/width]};
+    }).filter(b => W.overlap(W.toPixels(b.box,width,height),target) > .35);
+    return {...result,blocks};
+  }
+
   function accept(c, res, repairs) {
+    if (!current(c)) return release([c]);
     apply(c, res);
     // İkinci istek yalnızca çevrilmeden kalan yazı olduğuna dair kanıt varsa gider.
     const known = [...c.placed, ...c.low.filter((o) => !o.sure)].map((o) => o.box);
-    const missed = c.low.some((o) => o.sure) || c.placed.some((o) => o.partial)
+    const missed = c.low.length > 0 || c.placed.some((o) => o.partial)
       || W.missingText(c.pixels, known, c.core0 - c.y0, c.core1 - c.y0);
-    if (missed) repairs.push({ c, res }); else finish(c);
+    if (missed) repairs.push({ c, res, region: focusRegion(c,known) }); else finish(c);
   }
   async function repair(entries, run) {
     if (!entries.length) return;
     try {
-      const hashes = entries.map((e) => e.c.hash + ':repair');
+      S.stage = 'Eksik yazılar kontrol ediliyor'; badge();
+      const hashes = entries.map((e) => e.c.hash + ':repair071:' + JSON.stringify(e.region) + ':' + e.res.blocks.map(b=>b.box.join(',')).join(';'));
       const cached = await call('cacheGet', { hashes, lang: S.lang });
       for (let i = 0; i < entries.length; i++) {
-        const { c, res } = entries[i];
+        const { c, res, region } = entries[i];
         let result = cached[i];
         if (!live(run)) break;
         if (!result) {
-          const item = { ...(await encode(c)), hash: hashes[i] };
+          if (document.hidden || S.original) { release([c]); continue; }
+          if (!current(c)) { release([c]); continue; }
+          S.stage = region ? 'Eksik alan büyütülüp okunuyor' : 'Eksik yazılar yeniden okunuyor';
+          badge();
+          const item = { ...(await encode(region ? cropSource(c,region) : c)), hash: hashes[i] };
           if (!live(run)) break;
+          if (document.hidden || S.original) { release([c]); continue; }
           const done = (b) => c.placed.some((o) => !o.partial && o.original === b.original);
           [result] = await call('translateImages', { items: [item], lang: S.lang, context: { ...context(c.order),
-            repair: res.blocks.map((b) => ({ box: b.box, original: b.original, translated: done(b) })) } });
+            repair: region ? [] : res.blocks.map((b) => ({ box: b.box, original: b.original, translated: done(b) })) } });
         }
         if (!live(run)) break;
-        if (result && !result.error) apply(c, result, true);
+        if (current(c) && result && !result.error) {
+          apply(c, region ? restoreRegion(c,result,region) : result, true);
+        }
+        if (region && !c.placed.some(o => W.overlap(o.box,region.target) > .35) && !c.low.length) {
+          c.low.push({box:region.target});
+        }
         finish(c);
       }
     } catch (e) {
@@ -321,9 +416,9 @@
   }
   const release = (list) => list.forEach((c) => { if (c.state === 'busy') { c.state = 'new'; c.pixels = c.canvas = null; } });
   // Geçici hatada parça bir kez kendiliğinden yeniden denenir.
-  function fail(c, msg, wait = 500) {
+  function fail(c, msg, wait = 500, terminal = false) {
     c.pixels = c.canvas = null;
-    if (!c.tried) {
+    if (!terminal && !c.tried) {
       c.tried = true; c.state = 'wait';
       setTimeout(() => { if (c.state === 'wait') { c.state = 'new'; schedule(); } }, wait);
       return;
@@ -339,13 +434,15 @@
   }
 
   async function pumpText(run) {
-    if (!S.cfg.pageText || S.textBusy) return;
+    if (!S.cfg.pageText || S.textBusy || (!S.cfg.auto && S.manualText)) return;
+    S.manualText = true;
     S.textBusy = true;
     try {
-      await S.text.run((texts) => call('translateTexts', { texts, lang: S.lang }));
+      await S.text.run((texts) => { badge(); return call('translateTexts', { texts, lang: S.lang }); }, S.cfg.auto ? null : S.manualNodes,
+        () => live(run) && S.cfg.pageText && S.adapter.chapter() === S.chapter);
     } catch (e) {
       if (S.run === run && e.fatal && e.code !== 'cancelled') halt(e);
-    } finally { S.textBusy = false; }
+    } finally { if (live(run)) { S.textBusy = false; badge(); } }
   }
 
   let timer = 0;
@@ -354,6 +451,7 @@
     timer = setTimeout(() => { timer = 0; pump(); }, 65);
   }
   addEventListener('scroll', schedule, { passive: true, capture: true });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) schedule(); });
   addEventListener('resize', schedule, { passive: true });
   // Kaydırma olmadan sonradan beliren başlık, yorum ve görseller için seyrek denetim.
   setInterval(() => { if (S.phase === 'running' && !S.original && !document.hidden) schedule(); }, 700);
@@ -363,21 +461,58 @@
     if (!S.adapter) return { done: 0, total: 0 };
     let done = 0, total = 0;
     for (const e of S.chunks.values()) for (const c of e.list) {
-      if (c.state === 'new' && S.phase !== 'running') continue;
+      if (c.state === 'new' && (S.phase !== 'running' || !c.near || (S.picked && !S.picked.has(c)))) continue;
       total++;
       if (c.state === 'done' || c.state === 'failed') done++;
     }
-    return { done, total, images: S.adapter.images().length };
+    return { done, total };
   }
+  W.retryEnabled = () => S.cfg?.retryBubble && S.phase === 'running' && !S.original;
+  W.retryBubble = async (frame,block) => {
+    if (!W.retryEnabled() || S.bubble) return;
+    const run = S.run;
+    S.bubble = true; S.feedback = ''; badge();
+    try {
+      const value = await call('translateBubble',{original:block.original, lang:S.lang});
+      if (!live(run) || !frame.blocks.includes(block) || !block.node.isConnected) return;
+      const before = block.translation;
+      block.translation = W.matchCase(block.original,value,S.lang);
+      if (!value || !S.layer.draw(frame,block,S.cfg.fontScale)) {
+        block.translation = before;
+        S.feedback = 'Önceki çeviri korundu';
+      } else S.feedback = 'Balon güncellendi';
+    } catch (e) { if (live(run)) S.feedback = e.message; }
+    finally { if (live(run)) { S.bubble = false; S.refresh = true; badge(); schedule(); } }
+  };
+  function snapshot() {
+    const p = progress();
+    const pending = [...S.chunks.values()].some(e => e.list.some(c => c.state === 'wait'));
+    const busy = !!(S.jobs || S.textBusy || S.bubble || pending);
+    const title = S.phase === 'error' ? S.message : S.phase === 'stopped' ? 'Durduruldu'
+      : S.original ? 'Özgün görünüm' : S.bubble ? 'Balon çevriliyor'
+      : S.textBusy ? 'Sayfa metni çevriliyor' : S.jobs ? S.stage : pending ? 'Tekrar bekleniyor'
+      : S.counts.failed || S.counts.low || S.counts.nofit ? 'Eksik alanlar var' : 'Görünen sıra tamamlandı';
+    const i = S.info;
+    const detail = [
+      p.done + '/' + p.total + ' işlendi', S.hits + ' önbellek',
+      i && i.model.replace('gemini-','') + ' · ' + i.requests + '/' + i.dailyLimit + ' yerel',
+      S.cfg?.auto && distance() + ' ekran ileri', S.encoder, i?.note, S.feedback,
+      S.counts.low && S.counts.low + ' özgün bırakıldı', S.counts.failed && S.message
+    ].filter(Boolean).join(' · ');
+    return {phase:S.phase,original:S.original,message:S.message,busy,title,detail,
+      progress:p,counts:S.counts,site:S.adapter?.id || null};
+  }
+  let previousBadge;
   function badge() {
     if (!W.alive()) return;
-    const text = S.phase === 'error' ? '!' : S.phase === 'running' ? (S.jobs ? '…' : S.original ? '' : '✓') : '';
-    chrome.runtime.sendMessage({ type: 'badge', text, error: S.phase === 'error' }).catch(() => {});
+    const s = snapshot();
+    W.panel(S.cfg?.hud && S.phase !== 'idle',s,stop);
+    const text = S.phase === 'error' ? '!' : S.phase !== 'running' || S.original ? ''
+      : s.busy ? '…' : S.counts.failed || S.counts.low || S.counts.nofit ? '?' : '✓';
+    if (text === previousBadge) return;
+    previousBadge = text;
+    chrome.runtime.sendMessage({type:'badge',text,error:S.phase === 'error'}).catch(()=>{});
   }
-  const snapshot = () => ({
-    phase: S.phase, original: S.original, message: S.message, busy: S.jobs > 0,
-    progress: progress(), counts: S.counts, site: S.adapter?.id || null,
-  });
 
   async function start() {
     S.cfg = await call('config');
@@ -389,6 +524,7 @@
       S.adapter = adapter;
       S.chapter = adapter.chapter();
       S.lang = S.cfg.lang;
+      S.hits = 0;
       S.layer = new W.Layer(adapter.container(), S.lang);
       S.text = new W.PageText(adapter);
     }
@@ -397,7 +533,7 @@
     for (const e of S.chunks.values()) for (const c of e.list) if (c.state === 'failed' || (!again && c.state === 'busy')) { c.state = 'new'; c.tried = false; }
     S.counts.failed = 0;
     if (!again) S.run++;
-    S.phase = 'running'; S.message = '';
+    S.refresh = true; S.phase = 'running'; S.message = ''; S.feedback = '';
     pick();
     toggle(false);
   }
@@ -413,10 +549,13 @@
     badge();
   }
   function pick() {
+    S.manualText = false;
     S.picked = null;
-    if (!S.cfg.auto) S.picked = new Set(wanted());
+    if (!S.cfg.auto) { S.picked = new Set(wanted()); S.manualNodes = S.cfg.pageText ? S.text.collect().map(n=>[n,n.nodeValue]) : []; }
   }
   function abandon() {
+    controller.abort(); controller = new AbortController(); bitmaps.clear();
+    S.jobs = 0; S.textBusy = false; S.bubble = false;
     S.run++;
     for (const e of S.chunks.values()) release(e.list);
     if (W.alive()) chrome.runtime.sendMessage({ type: 'cancel' }).catch(() => {});
@@ -429,7 +568,7 @@
   function toggle(original) {
     S.original = original;
     S.layer?.show(!original);
-    S.text?.show(!original);
+    S.text?.show(!original && S.cfg.pageText);
     if (original && W.alive()) badge(); else schedule();
   }
 
@@ -443,9 +582,12 @@
         const old = S.cfg;
         S.cfg = await call('config');
         if (!S.layer) return;
+        S.refresh = true;
         if (S.lang !== S.cfg.lang) return reset();
         if (old.fontScale !== S.cfg.fontScale) S.layer.rescale(S.cfg.fontScale);
-        if (old.auto !== S.cfg.auto) pick();
+        if (old.pageText !== S.cfg.pageText) S.text.show(S.cfg.pageText && !S.original);
+        if (old.auto !== S.cfg.auto && live(S.run)) pick();
+        badge();
         schedule();
       },
     }[msg?.cmd];

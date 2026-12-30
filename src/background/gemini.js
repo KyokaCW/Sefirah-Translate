@@ -9,6 +9,13 @@ const MAX_WAIT = 60000;
 const SHORT_WAIT = 20000;            // kota bu kadar kısa sürede açılacaksa model değiştirilmez
 
 // Google bir modeli vermezse istek sıradaki modelle sürer; asıl model bir süre yeniden yoklanmaz.
+function untilReset() {
+  const hour = new Intl.DateTimeFormat('en-US', {timeZone:'America/Los_Angeles',hourCycle:'h23',hour:'2-digit'});
+  const now = Date.now();
+  let next = Math.floor(now / 3600000) * 3600000;
+  do { next += 3600000; } while (hour.format(next) !== '00');
+  return next - now;
+}
 const BUSY_TIME = 10 * 60000;
 const BUSY_TIME_LONG = 3 * 3600000; // günlük kota dolduysa veya model kaldırıldıysa
 const shortName = (m) => MODELS[m].label.replace(/ \(.*/, '');
@@ -33,6 +40,12 @@ export async function notice(model) {
   if (waitNote) return waitNote;
   const busy = await busyMap();
   const now = await available(model, busy);
+  if (busy[now]) return 'Uygun model yok. Yeniden deneme zamanı bekleniyor.';
+  if (busy[model]?.why.includes('(503)')) {
+    const seconds = Math.ceil((busy[model].until - Date.now()) / 1000);
+    return shortName(model) + ' geçici olarak kullanılamıyor (503). ' + shortName(now) +
+      ' seçildi. Ana model ' + seconds + ' sn sonra yeniden denenebilir.';
+  }
   return now === model ? '' : `${shortName(model)} ${busy[model].why}. Şimdilik ${shortName(now)} kullanılıyor.`;
 }
 
@@ -81,7 +94,7 @@ const isDailyQuota = (body) =>
 
 // parts: generateContent içerik parçaları. JSON olarak çözülmüş yanıtı döndürür.
 // onModel: yanıtı gerçekten veren modeli bildirir (yedek model kullanılmış olabilir).
-export async function generate({ model: chosen, system, parts, schema, signal, onModel }) {
+export async function generate({ model: chosen, system, parts, schema, signal, onModel, test = false }) {
   const key = await getKey();
   if (!key) throw new ApiError('nokey', 'Önce Gemini API anahtarını gir.', true);
   await acquire();
@@ -89,8 +102,9 @@ export async function generate({ model: chosen, system, parts, schema, signal, o
     let model = await available(chosen);
     // Sıradaki modele geçer; true dönerse deneme sayısı baştan başlar.
     const switchModel = async (why, ms) => {
-      if (!MODELS[model].next) return false;
+      if (test) return false;
       await markBusy(model, why, ms);
+      if (!MODELS[model].next) return false;
       model = await available(MODELS[model].next);
       return true;
     };
@@ -98,12 +112,24 @@ export async function generate({ model: chosen, system, parts, schema, signal, o
       waitNote = `${shortName(model)} ${why}. ${Math.round(ms / 1000)} sn sonra yeniden denenecek.`;
       try { await sleep(ms, signal); } finally { waitNote = ''; }
     };
+    let budget = test ? 1 : 5;
     for (let attempt = 0; ; attempt++) {
+      if (!budget--) throw new ApiError('limit', 'Deneme sınırına ulaşıldı.', true);
+      // Bir başka istek beklerken ortak model durumu değişmiş olabilir.
+      const busy = await busyMap();
+      const next = await available(model, busy);
+      if (next !== model) {
+        model = next;
+        attempt = 0; // Toplam istek bütçesi aynı kalır.
+      }
+      if (busy[model]) throw new ApiError('quota', 'Modeller beklemede. Daha sonra tekrar dene.', true);
+      if (key !== await getKey()) throw new ApiError('key', 'Anahtar değişti.', true);
       if (signal?.aborted) throw new ApiError('cancelled', 'Durduruldu');
-      if (!(await reserveRequest())) {
+      if (!(await reserveRequest(model, signal))) {
+        if (signal?.aborted) throw new ApiError('cancelled','Durduruldu');
         throw new ApiError('limit', 'Belirlediğin günlük istek sınırı doldu.', true);
       }
-      const last = attempt >= MAX_ATTEMPTS - 1;
+      const last = !budget || attempt >= MAX_ATTEMPTS - 1;
       let res, body;
       try {
         res = await fetch(`${ENDPOINT}${model}:generateContent`, {
@@ -148,17 +174,20 @@ export async function generate({ model: chosen, system, parts, schema, signal, o
         const wait = retryAfter(res, body, attempt);
         const daily = isDailyQuota(body);
         if ((daily || wait > SHORT_WAIT || attempt > 0)
-          && (await switchModel(daily ? 'için günlük kotan doldu' : 'için kotan doldu', daily ? BUSY_TIME_LONG : Math.max(wait, 60000)))) { attempt = -1; continue; }
+          && (await switchModel(daily ? 'için günlük kotan doldu' : 'için kotan doldu', daily ? untilReset() : Math.max(wait, 60000)))) { attempt = -1; continue; }
         if (daily) throw new ApiError('quota', 'Gemini günlük kotan doldu.', true);
         if (last || wait > MAX_WAIT) throw new ApiError('quota', 'Gemini istek kotası doldu. Biraz sonra yeniden başlat.', true);
         await pause(wait, 'için dakikalık kotan doldu');
         continue;
       }
       if (res.status >= 500) {
-        // İlk hata geçici olabilir; ikincisinde bekletmeden sıradaki modele geçilir.
-        if (attempt > 0 && (await switchModel(`şu an yoğun (${res.status})`, BUSY_TIME))) { attempt = -1; continue; }
-        if (last) throw new ApiError('server', `Gemini şu an yoğun (${res.status}). Biraz sonra yeniden başlat.`, true);
-        await pause(retryAfter(res, body, attempt), `şu an yoğun (${res.status})`);
+        if (last) throw new ApiError('server','Gemini yanıt vermedi.',true);
+        const delay = retryAfter(res, body, attempt);
+        const cooldown = res.status === 503 ? Math.max(60000, delay) : BUSY_TIME;
+        // Tek bir geçici hata ana modeli devreden çıkarmasın.
+        if (attempt > 0 && (await switchModel(`şu an yoğun (${res.status})`, cooldown))) { attempt = -1; continue; }
+        if (delay > MAX_WAIT) throw new ApiError('server','Sunucu uzun bekleme istedi.',true);
+        await pause(delay, `şu an yoğun (${res.status})`);
         continue;
       }
       throw new ApiError('request', `Gemini isteği kabul etmedi (HTTP ${res.status}).`, true);
